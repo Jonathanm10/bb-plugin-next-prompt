@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ForkProvider, SessionRef } from "./source.ts";
-import { SUGGESTION_DEFAULTS, SUGGESTION_RULES, SUGGESTION_STYLE } from "./vendor/next-prompt-core.ts";
+import { SUGGESTION_DEFAULTS } from "./vendor/next-prompt-core.ts";
 
 /** A choice from bb's provider/model picker. */
 export interface ModelSelection {
@@ -159,22 +159,24 @@ export async function completeWithCodex(
 }
 
 /**
- * The one message a fork receives. The forked session is the context, so this
- * adds only what to predict and the reply format normalizeSuggestions reads.
+ * The one message a fork receives; the forked session is the context. Short on
+ * purpose: with SYSTEM_PROMPT's full rules Haiku returned nothing on 4 of 6
+ * runs over three real threads, and with this text it answered all 6, its best
+ * suggestion being the next step the assistant had named.
  */
-export const FORK_PROMPT = `[SUGGESTION MODE] Predict the next message the user will send in this conversation, written as the user would type it. Do not use tools and do not continue the work.
+export const FORK_PROMPT = `[SUGGESTION MODE] Predict the next message the user will send in this conversation. Do not use tools and do not continue the work.
 
-${SUGGESTION_RULES}
+Your job is to predict what THEY would type - not what you think they should do. Be specific: "run the tests" beats "continue". Give up to 3 suggestions, best first, each a real alternative; one obvious next step is one suggestion. Return none when the assistant says work is running, the task is finished and the user asked for nothing more, or the only reply would be an acknowledgment.
 
-${SUGGESTION_STYLE}
+Format: 2-12 words each, written as the user would type it, in the user's style and language.
 
 Reply with ONLY JSON: {"suggestions": ["<text>", ...]}, or {"suggestions": []} when there is no clear next step.`;
 
 /**
  * Fork models used unless the picked model belongs to the thread's provider.
- * A fork resends the whole session with no cache to reuse, so the cheapest
- * model that predicts well wins: Haiku took 2.9 s and $0.012 on a 58k-token
- * session; gpt-6-luna is Codex's "fast and affordable" model.
+ * A fork resends the whole session, so the cheapest model that predicts well
+ * wins: Haiku answered in 2.3-4.4 s; gpt-6-luna is Codex's "fast and
+ * affordable" model.
  */
 export const FORK_DEFAULTS: Record<ForkProvider, ModelSelection> = {
 	"claude-code": { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" },
@@ -264,7 +266,10 @@ export async function forkWithClaude(
 	selection: ModelSelection,
 	signal: AbortSignal,
 ): Promise<ForkReply> {
-	const env = forkEnv(process.env);
+	// The session's own cache is keyed to its tools and model, and a fork's cache
+	// ends in FORK_PROMPT, which the next turn's history pushes out of place. A
+	// cache write is never read back, and costs twice plain input.
+	const env: NodeJS.ProcessEnv = { ...forkEnv(process.env), DISABLE_PROMPT_CACHING: "1" };
 	if (claudeEffort(selection.reasoningLevel) === undefined) env.MAX_THINKING_TOKENS = "0";
 	const stdout = await run(claudePath, claudeForkArgs(ref, selection), FORK_PROMPT, ref.cwd, signal, env);
 	const result = JSON.parse(stdout) as {
