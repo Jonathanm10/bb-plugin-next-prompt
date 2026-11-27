@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ForkProvider, SessionRef } from "./source.ts";
+import type { SessionRef } from "./source.ts";
 import { SUGGESTION_DEFAULTS } from "./vendor/next-prompt-core.ts";
 
 /** A choice from bb's provider/model picker. */
@@ -173,15 +173,18 @@ Format: 2-12 words each, written as the user would type it, in the user's style 
 Reply with ONLY JSON: {"suggestions": ["<text>", ...]}, or {"suggestions": []} when there is no clear next step.`;
 
 /**
- * Fork models used unless the picked model belongs to the thread's provider.
- * A fork resends the whole session, so the cheapest model that predicts well
- * wins: Haiku answered in 2.3-4.4 s; gpt-6-luna is Codex's "fast and
- * affordable" model.
+ * The fork's model unless the picked one belongs to the session's provider. A
+ * fork resends the whole session, so the cheapest model that predicts well
+ * wins. Claude: Haiku, 3-5 s with the best suggestion right on 6 of 6 runs.
+ * Codex: the session's own model at low effort; gpt-6-luna, its cheapest,
+ * returned nothing on 5 of 5 runs where the session's model named the next
+ * message. An empty model lets Codex pick its default.
  */
-export const FORK_DEFAULTS: Record<ForkProvider, ModelSelection> = {
-	"claude-code": { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" },
-	codex: { providerId: "codex", model: "gpt-6-luna", reasoningLevel: "low" },
-};
+export function forkDefault(ref: SessionRef): ModelSelection {
+	return ref.provider === "claude-code"
+		? { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" }
+		: { providerId: "codex", model: ref.model ?? "", reasoningLevel: "low" };
+}
 
 export interface ForkReply {
 	text: string;
@@ -245,7 +248,7 @@ export function codexForkArgs(ref: SessionRef, selection: ModelSelection, outFil
 		"--sandbox", "read-only",
 		"--color", "never",
 		"-c", `model_reasoning_effort=${codexEffort(selection.reasoningLevel)}`,
-		"--model", selection.model,
+		...(selection.model ? ["--model", selection.model] : []),
 		"--output-last-message", outFile,
 		"--json",
 		"fork", ref.sessionId,

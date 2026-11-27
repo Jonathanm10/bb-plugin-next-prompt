@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFakeSdk, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { claudeForkArgs, codexForkArgs, forkEnv } from "../backends.ts";
+import { claudeForkArgs, codexForkArgs, forkDefault, forkEnv } from "../backends.ts";
 import { claudeSessionPath, codexSessionDir, resolveSource, type SessionRef } from "../source.ts";
 
 const T = "thr_1";
@@ -19,20 +19,13 @@ function sdk({
 			threads: {
 				get: async () => makeThreadResponse({ id: T, providerId, environmentId: "env_1" }),
 				events: {
-					list: async () =>
-						sessionId
-							? [
-									{
-										id: "evt_1",
-										seq: 9,
-										type: "thread/identity",
-										threadId: T,
-										scope: { kind: "thread" },
-										createdAt: 0,
-										data: { providerThreadId: sessionId },
-									},
-								]
-							: [],
+					list: async (args) => {
+						const base = { id: "evt_1", seq: 9, threadId: T, scope: { kind: "thread" }, createdAt: 0 };
+						if (args.types?.[0] === "client/turn/requested") {
+							return [{ ...base, type: "client/turn/requested", data: { execution: { model: "session-model" } } }] as never;
+						}
+						return sessionId ? [{ ...base, type: "thread/identity", data: { providerThreadId: sessionId } }] : [];
+					},
 				},
 			},
 			environments: { get: async () => ({ hostId, path }) as never },
@@ -46,7 +39,7 @@ const missing = async () => undefined;
 test("a Claude Code thread on this machine forks its session in the environment's directory", async () => {
 	assert.deepEqual(await resolveSource(sdk(), T, found), {
 		kind: "fork",
-		ref: { provider: "claude-code", sessionId: "sess-1", cwd: "/work/repo" },
+		ref: { provider: "claude-code", sessionId: "sess-1", cwd: "/work/repo", model: "session-model" },
 	});
 });
 
@@ -54,7 +47,7 @@ test("a Codex thread forks its session", async () => {
 	const source = await resolveSource(sdk({ providerId: "codex", sessionId: "01a2186c-7119-7b01-9d9a-00b1cf28e039" }), T, found);
 	assert.deepEqual(source, {
 		kind: "fork",
-		ref: { provider: "codex", sessionId: "01a2186c-7119-7b01-9d9a-00b1cf28e039", cwd: "/work/repo" },
+		ref: { provider: "codex", sessionId: "01a2186c-7119-7b01-9d9a-00b1cf28e039", cwd: "/work/repo", model: "session-model" },
 	});
 });
 
@@ -71,7 +64,7 @@ test("other providers, remote sessions, unstarted sessions and missing files rea
 	}
 });
 
-const claudeRef: SessionRef = { provider: "claude-code", sessionId: "sess-1", cwd: "/work/repo" };
+const claudeRef: SessionRef = { provider: "claude-code", sessionId: "sess-1", cwd: "/work/repo", model: "claude-opus-5-5" };
 const valueAfter = (args: string[], flag: string) => args[args.indexOf(flag) + 1];
 
 test("the Claude fork resumes a throwaway copy of the session and saves nothing", () => {
@@ -89,7 +82,7 @@ test("the Claude fork resumes a throwaway copy of the session and saves nothing"
 });
 
 test("the Codex fork is ephemeral and read-only, with every option before the fork subcommand", () => {
-	const ref: SessionRef = { provider: "codex", sessionId: "01a2-sess", cwd: "/work/repo" };
+	const ref: SessionRef = { provider: "codex", sessionId: "01a2-sess", cwd: "/work/repo", model: "gpt-6.2-sol" };
 	const args = codexForkArgs(ref, { providerId: "codex", model: "gpt-6-luna", reasoningLevel: "low" }, "/tmp/out.txt");
 	assert.deepEqual(args.slice(-3), ["fork", "01a2-sess", "-"]);
 	const options = args.slice(0, -3);
@@ -99,6 +92,14 @@ test("the Codex fork is ephemeral and read-only, with every option before the fo
 	assert.equal(valueAfter(options, "--model"), "gpt-6-luna");
 	assert.equal(valueAfter(options, "--output-last-message"), "/tmp/out.txt");
 	assert.ok(options.includes("model_reasoning_effort=low"));
+	const unknown = codexForkArgs({ ...ref, model: null }, forkDefault({ ...ref, model: null }), "/tmp/out.txt");
+	assert.ok(!unknown.includes("--model"), "with no recorded model Codex picks its own");
+});
+
+test("unpicked, a Claude fork runs on Haiku and a Codex fork on the session's own model at low effort", () => {
+	assert.deepEqual(forkDefault(claudeRef), { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" });
+	const codexRef: SessionRef = { provider: "codex", sessionId: "01a2-sess", cwd: "/w", model: "gpt-6.2-sol" };
+	assert.deepEqual(forkDefault(codexRef), { providerId: "codex", model: "gpt-6.2-sol", reasoningLevel: "low" });
 });
 
 test("a fork drops the session variables of the agent that started the server and keeps auth and config", () => {
@@ -127,11 +128,12 @@ test("a fork drops the session variables of the agent that started the server an
 });
 
 test("session files are looked up where each CLI keeps them", () => {
-	const ref: SessionRef = { provider: "claude-code", sessionId: "sess-1", cwd: "/Users/me/.bb/ws/thr_ab" };
+	const ref: SessionRef = { provider: "claude-code", sessionId: "sess-1", cwd: "/Users/me/.bb/ws/thr_ab", model: null };
 	assert.equal(claudeSessionPath(ref, { CLAUDE_CONFIG_DIR: "/cfg" }), "/cfg/projects/-Users-me--bb-ws-thr-ab/sess-1.jsonl");
 	const created = new Date(2026, 10, 26, 16, 14, 49);
 	const hex = created.getTime().toString(16).padStart(12, "0");
 	const v7 = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7b01-9d9a-00b1cf28e039`;
-	assert.equal(codexSessionDir({ provider: "codex", sessionId: v7, cwd: "/w" }, { CODEX_HOME: "/codex" }), "/codex/sessions/2026/11/26");
-	assert.equal(codexSessionDir({ provider: "codex", sessionId: "d51ce904-ac46-4c12-b76b-d89a77362c01", cwd: "/w" }), undefined);
+	const codex = (sessionId: string): SessionRef => ({ provider: "codex", sessionId, cwd: "/w", model: null });
+	assert.equal(codexSessionDir(codex(v7), { CODEX_HOME: "/codex" }), "/codex/sessions/2026/11/26");
+	assert.equal(codexSessionDir(codex("d51ce904-ac46-4c12-b76b-d89a77362c01")), undefined);
 });
