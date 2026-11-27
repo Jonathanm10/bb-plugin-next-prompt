@@ -428,7 +428,8 @@ export default definePluginApp((app) => {
 	app.slots.settingsSection({
 		id: "model",
 		title: "Suggestion model",
-		description: "Pick the provider and model that write suggestions. With no saved choice, Claude Code's Sonnet 5.5 at low reasoning.",
+		description:
+			"Pick the provider and model that write suggestions. Session forks use it only for threads of the same provider. With no saved choice, forks run on Haiku 5.5 (Claude Code) or the session's own model (Codex), and transcript requests on Claude Code's Sonnet 5.5, all at low reasoning.",
 		component: ModelSettings,
 	});
 	app.composer.customize({
