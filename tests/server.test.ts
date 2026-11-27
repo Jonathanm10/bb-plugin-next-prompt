@@ -117,8 +117,14 @@ test("show and suggest print one suggestion per line and the list as JSON", asyn
 	const json = JSON.parse((await current.harness.runCli(["show", T, "--json"])).stdout) as { texts: string[] };
 	assert.deepEqual(json.texts, ["run the tests", "no, leave it"]);
 	replies.push('{"suggestions": ["commit this"]}');
-	const again = JSON.parse((await current.harness.runCli(["suggest", T, "--json"])).stdout) as { texts: string[]; reason: string };
-	assert.deepEqual(again, { texts: ["commit this"], reason: "shown" });
+	const again = JSON.parse((await current.harness.runCli(["suggest", T, "--json"])).stdout) as {
+		texts: string[];
+		reason: string;
+		source: unknown;
+	};
+	assert.deepEqual(again.texts, ["commit this"]);
+	assert.equal(again.reason, "shown");
+	assert.deepEqual(again.source, { kind: "transcript", reason: "HTTP API override is on" });
 });
 
 test("a reply that is not JSON shows nothing and says so", async () => {
@@ -194,14 +200,14 @@ test("a worker thread is told to answer with the JSON the library reads", async 
 	assert.deepEqual(await suggestionTexts(current), ["run the tests", "no, leave it"]);
 });
 
-test("a saved display of banner becomes cards", async () => {
+test("a saved display of banner falls back to the ghost default", async () => {
 	const current = createFakePluginHost({
 		pluginId: "next-prompt",
 		settings: { display: "banner", apiFormat: "anthropic", apiModel: "test-model" },
 	});
 	await plugin(current.bb);
 	const status = JSON.parse((await current.harness.runCli(["status", "--json"])).stdout) as { display: string };
-	assert.equal(status.display, "cards");
+	assert.equal(status.display, "ghost");
 });
 
 test("a record in the old one-text format is dropped and the thread asks again", async () => {

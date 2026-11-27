@@ -5,7 +5,8 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SUGGESTION_DEFAULTS } from "./vendor/next-prompt-core.ts";
+import type { ForkProvider, SessionRef } from "./source.ts";
+import { SUGGESTION_DEFAULTS, SUGGESTION_RULES, SUGGESTION_STYLE } from "./vendor/next-prompt-core.ts";
 
 /** A choice from bb's provider/model picker. */
 export interface ModelSelection {
@@ -58,19 +59,22 @@ const CODEX_EFFORTS: Record<string, string> = {
 	ultra: "xhigh",
 };
 
+const claudeEffort = (level: string) => (Object.hasOwn(CLAUDE_EFFORTS, level) ? CLAUDE_EFFORTS[level] : undefined);
+const codexEffort = (level: string) => (Object.hasOwn(CODEX_EFFORTS, level) ? CODEX_EFFORTS[level] : "low");
+
 function run(
 	command: string,
 	args: string[],
 	stdin: string,
 	cwd: string,
 	signal: AbortSignal,
-	env: Record<string, string> = {},
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const child = spawn(command, args, {
 			cwd,
 			signal,
-			env: { ...process.env, ...env },
+			env,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		let stdout = "";
@@ -102,7 +106,7 @@ export async function completeWithClaude(
 	selection: ModelSelection,
 	request: CompletionRequest,
 ): Promise<string> {
-	const effort = Object.hasOwn(CLAUDE_EFFORTS, selection.reasoningLevel) ? CLAUDE_EFFORTS[selection.reasoningLevel] : undefined;
+	const effort = claudeEffort(selection.reasoningLevel);
 	const thinking = effort !== undefined;
 	const args = [
 		"-p",
@@ -116,7 +120,7 @@ export async function completeWithClaude(
 		"--system-prompt", request.system,
 		"--output-format", "json",
 	];
-	const stdout = await run(claudePath, args, request.prompt, tmpdir(), request.signal, thinking ? {} : { MAX_THINKING_TOKENS: "0" });
+	const stdout = await run(claudePath, args, request.prompt, tmpdir(), request.signal, thinking ? process.env : { ...process.env, MAX_THINKING_TOKENS: "0" });
 	const result = JSON.parse(stdout) as { result?: unknown; is_error?: unknown };
 	if (result.is_error === true || typeof result.result !== "string") {
 		throw new Error(`claude: ${String(result.result ?? "no result")}`);
@@ -133,7 +137,7 @@ export async function completeWithCodex(
 	const dir = await mkdtemp(join(tmpdir(), "bb-next-prompt-"));
 	try {
 		const outFile = join(dir, "last-message.txt");
-		const effort = Object.hasOwn(CODEX_EFFORTS, selection.reasoningLevel) ? CODEX_EFFORTS[selection.reasoningLevel] : "low";
+		const effort = codexEffort(selection.reasoningLevel);
 		const args = [
 			"exec",
 			"--skip-git-repo-check",
@@ -149,6 +153,169 @@ export async function completeWithCodex(
 		];
 		await run(codexPath, args, `${request.system}\n\n---\n\n${request.prompt}`, dir, request.signal);
 		return await readFile(outFile, "utf8");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+/**
+ * The one message a fork receives. The forked session is the context, so this
+ * adds only what to predict and the reply format normalizeSuggestions reads.
+ */
+export const FORK_PROMPT = `[SUGGESTION MODE] Predict the next message the user will send in this conversation, written as the user would type it. Do not use tools and do not continue the work.
+
+${SUGGESTION_RULES}
+
+${SUGGESTION_STYLE}
+
+Reply with ONLY JSON: {"suggestions": ["<text>", ...]}, or {"suggestions": []} when there is no clear next step.`;
+
+/**
+ * Fork models used unless the picked model belongs to the thread's provider.
+ * A fork resends the whole session with no cache to reuse, so the cheapest
+ * model that predicts well wins: Haiku took 2.9 s and $0.012 on a 58k-token
+ * session; gpt-6-luna is Codex's "fast and affordable" model.
+ */
+export const FORK_DEFAULTS: Record<ForkProvider, ModelSelection> = {
+	"claude-code": { providerId: "claude-code", model: "claude-haiku-5-5", reasoningLevel: "low" },
+	codex: { providerId: "codex", model: "gpt-6-luna", reasoningLevel: "low" },
+};
+
+export interface ForkReply {
+	text: string;
+	/** Token counts as the CLI reports them. */
+	usage?: string;
+}
+
+// Variables an agent sets for its own session and tools. A server started
+// from an agent's shell passes them on, and a fork must not act as that agent.
+// Auth and config variables such as CLAUDE_CODE_OAUTH_TOKEN or CODEX_HOME stay.
+const SESSION_VARIABLES = new RegExp(
+	`^(${[
+		"CLAUDECODE",
+		"CLAUDE_PID",
+		"CLAUDE_EFFORT",
+		"CLAUDE_PROJECT_DIR",
+		"CLAUDE_ENV_FILE",
+		"CLAUDE_AGENT_SDK_VERSION",
+		"CLAUDE_PLUGIN_\\w+",
+		"CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SSE_PORT|ARTIFACT|SESSION_\\w+|CHILD_\\w+|MESSAGING_\\w+)",
+		"CODEX_THREAD_ID",
+		"CODEX_SANDBOX\\w*",
+		"CODEX_COMPANION_\\w+",
+		"BB_THREAD_\\w+",
+		"BB_ENVIRONMENT_ID",
+		"BB_PROJECT_ID",
+	].join("|")})$`,
+);
+
+export function forkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return Object.fromEntries(Object.entries(env).filter(([name]) => !SESSION_VARIABLES.test(name)));
+}
+
+/** `claude -p` on a throwaway fork of the session: one turn, no tools, MCP servers, hooks or saved session. */
+export function claudeForkArgs(ref: SessionRef, selection: ModelSelection): string[] {
+	const effort = claudeEffort(selection.reasoningLevel);
+	return [
+		"-p",
+		"--resume", ref.sessionId,
+		"--fork-session",
+		"--no-session-persistence",
+		"--model", selection.model,
+		...(effort ? ["--effort", effort] : []),
+		"--max-turns", "1",
+		"--tools", "",
+		"--strict-mcp-config",
+		"--setting-sources", "",
+		"--disable-slash-commands",
+		"--output-format", "json",
+	];
+}
+
+/** Codex's global options must precede `fork`: after it they are rejected. */
+export function codexForkArgs(ref: SessionRef, selection: ModelSelection, outFile: string): string[] {
+	return [
+		"exec",
+		"--ephemeral",
+		"--skip-git-repo-check",
+		"--ignore-user-config",
+		"--ignore-rules",
+		"--sandbox", "read-only",
+		"--color", "never",
+		"-c", `model_reasoning_effort=${codexEffort(selection.reasoningLevel)}`,
+		"--model", selection.model,
+		"--output-last-message", outFile,
+		"--json",
+		"fork", ref.sessionId,
+		"-",
+	];
+}
+
+type ClaudeUsage = {
+	input_tokens?: number;
+	cache_creation_input_tokens?: number;
+	cache_read_input_tokens?: number;
+	output_tokens?: number;
+};
+
+export async function forkWithClaude(
+	claudePath: string,
+	ref: SessionRef,
+	selection: ModelSelection,
+	signal: AbortSignal,
+): Promise<ForkReply> {
+	const env = forkEnv(process.env);
+	if (claudeEffort(selection.reasoningLevel) === undefined) env.MAX_THINKING_TOKENS = "0";
+	const stdout = await run(claudePath, claudeForkArgs(ref, selection), FORK_PROMPT, ref.cwd, signal, env);
+	const result = JSON.parse(stdout) as {
+		result?: unknown;
+		is_error?: unknown;
+		usage?: ClaudeUsage;
+		modelUsage?: Record<string, { costUSD?: number }>;
+	};
+	if (result.is_error === true || typeof result.result !== "string") {
+		throw new Error(`claude: ${String(result.result ?? "no result")}`);
+	}
+	const usage = result.usage;
+	// modelUsage carries the resumed session's totals too; only a model the session never used is this fork alone.
+	const cost = result.modelUsage?.[selection.model]?.costUSD;
+	return {
+		text: result.result,
+		usage: usage
+			? `in ${usage.input_tokens ?? 0}, cache write ${usage.cache_creation_input_tokens ?? 0}, cache read ${usage.cache_read_input_tokens ?? 0}, out ${usage.output_tokens ?? 0}${cost === undefined ? "" : `; ${selection.model} total $${cost.toFixed(4)}`}`
+			: undefined,
+	};
+}
+
+export async function forkWithCodex(
+	codexPath: string,
+	ref: SessionRef,
+	selection: ModelSelection,
+	signal: AbortSignal,
+): Promise<ForkReply> {
+	const dir = await mkdtemp(join(tmpdir(), "bb-next-prompt-"));
+	try {
+		const outFile = join(dir, "last-message.txt");
+		const stdout = await run(codexPath, codexForkArgs(ref, selection, outFile), FORK_PROMPT, ref.cwd, signal, forkEnv(process.env));
+		const completed = stdout
+			.split("\n")
+			.map((line) => {
+				try {
+					return JSON.parse(line) as { type?: string; usage?: Record<string, number> };
+				} catch {
+					return undefined;
+				}
+			})
+			.filter((event) => event?.type === "turn.completed")
+			.at(-1);
+		const usage = completed?.usage;
+		return {
+			text: await readFile(outFile, "utf8"),
+			// Codex reports the whole session's totals, forked history included.
+			usage: usage
+				? `session totals in ${usage.input_tokens ?? 0} (cached ${usage.cached_input_tokens ?? 0}), out ${usage.output_tokens ?? 0}`
+				: undefined,
+		};
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

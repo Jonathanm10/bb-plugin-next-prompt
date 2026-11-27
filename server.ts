@@ -7,14 +7,20 @@ import { z } from "zod";
 import {
 	API_FORMATS,
 	DEFAULT_SELECTION,
+	FORK_DEFAULTS,
+	FORK_PROMPT,
 	completeWithApi,
 	completeWithClaude,
 	completeWithCodex,
+	forkWithClaude,
+	forkWithCodex,
 	type ApiFormat,
 	type CompletionRequest,
+	type ForkReply,
 	type ModelSelection,
 } from "./backends.ts";
 import { SUGGESTION_CHANGED } from "./shared.ts";
+import { FORK_PROVIDERS, describeSource, resolveSource, type ForkProvider, type Source } from "./source.ts";
 import { conversationMessages } from "./suggest.ts";
 import {
 	SYSTEM_PROMPT,
@@ -63,7 +69,10 @@ export const rpcContract = defineRpcContract({
 
 type SpawnArgs = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0];
 
-type Outcome = { threadId: string; result: string; at: string };
+type Outcome = { threadId: string; source: string; result: string; ms?: number; usage?: string; at: string };
+type Generated = { texts?: string[]; reason: string; source?: Source; ms?: number; usage?: string };
+
+const SOURCES = ["session-fork", "transcript"] as const;
 
 /**
  * What the plugin last concluded for a thread's conversation, kept in kv so a
@@ -109,12 +118,20 @@ export default async function plugin(bb: BbPluginApi) {
 			description: "After each finished turn in a visible thread, generate up to three suggestions.",
 			default: true,
 		},
+		source: {
+			type: "select",
+			label: "Predict from",
+			description:
+				"session-fork: a throwaway fork of the thread's own Claude Code or Codex session, so the model sees everything the agent saw. Falls back to transcript for other providers and for sessions on another machine. transcript: the recent user and assistant text bb stores.",
+			options: [...SOURCES],
+			default: "session-fork",
+		},
 		display: {
 			type: "select",
 			label: "Show suggestions as",
 			description: "cards: numbered cards above the composer. ghost: the best one as grey text inside the empty composer. both: cards and grey text.",
 			options: ["cards", "ghost", "both"],
-			default: "cards",
+			default: "ghost",
 		},
 		cardClick: {
 			type: "select",
@@ -176,13 +193,35 @@ export default async function plugin(bb: BbPluginApi) {
 	const storedSelection = modelSelectionSchema.safeParse(await bb.storage.kv.get(MODEL_SELECTION_KEY));
 	let selection: ModelSelection | null = storedSelection.success ? storedSelection.data : null;
 
-	/** One line naming what answers the next request, for status output. */
-	const describeRoute = (): string => {
+	const forking = () => values.source === "session-fork" && (values.apiFormat as ApiFormat) === "off";
+
+	/** The picked model when it belongs to the forked session's provider, else that provider's default. */
+	const forkSelection = (provider: ForkProvider): ModelSelection =>
+		selection?.providerId === provider ? selection : FORK_DEFAULTS[provider];
+
+	/** What answers a transcript request. */
+	const describeTranscriptRoute = (): string => {
 		const format = values.apiFormat as ApiFormat;
 		if (format !== "off") return `${format} API ${values.apiModel || "(no model)"} at ${values.apiBaseUrl || "default URL"}`;
 		const active = selection ?? DEFAULT_SELECTION;
 		const via = active.providerId === "claude-code" ? "claude -p" : active.providerId === "codex" ? "codex exec" : "hidden worker thread";
 		return `${active.providerId}/${active.model} @ ${active.reasoningLevel} via ${via}${selection ? "" : " (default)"}`;
+	};
+
+	/** One line naming what answers the next request, for status output. */
+	const describeRoute = (): string => {
+		if (!forking()) return describeTranscriptRoute();
+		const forks = FORK_PROVIDERS.map((provider) => {
+			const active = forkSelection(provider);
+			return `${provider}: ${active.model} @ ${active.reasoningLevel}`;
+		});
+		return `session fork (${forks.join("; ")}), else transcript via ${describeTranscriptRoute()}`;
+	};
+
+	const sourceFor = (threadId: string, signal?: AbortSignal): Promise<Source> => {
+		if (values.source === "transcript") return Promise.resolve({ kind: "transcript", reason: "source setting is transcript" });
+		if ((values.apiFormat as ApiFormat) !== "off") return Promise.resolve({ kind: "transcript", reason: "HTTP API override is on" });
+		return resolveSource(bb.sdk, threadId, undefined, signal);
 	};
 
 	/** Hidden worker thread on any bb provider, archived and stopped after each attempt. */
@@ -225,7 +264,18 @@ export default async function plugin(bb: BbPluginApi) {
 		}
 	};
 
-	const complete = (threadId: string, request: CompletionRequest): Promise<string> => {
+	const complete = async (threadId: string, source: Source, request: CompletionRequest): Promise<ForkReply> => {
+		if (source.kind === "fork") {
+			const { ref } = source;
+			const active = forkSelection(ref.provider);
+			return ref.provider === "claude-code"
+				? forkWithClaude(values.claudePath.trim() || "claude", ref, active, request.signal)
+				: forkWithCodex(values.codexPath.trim() || "codex", ref, active, request.signal);
+		}
+		return { text: await completeTranscript(threadId, request) };
+	};
+
+	const completeTranscript = (threadId: string, request: CompletionRequest): Promise<string> => {
 		const format = values.apiFormat as ApiFormat;
 		if (format !== "off") {
 			return completeWithApi(
@@ -253,7 +303,7 @@ export default async function plugin(bb: BbPluginApi) {
 
 	// Covers what decides the reply, not normalizeSuggestions' checks: looser
 	// checks in a later release leave "silent" records until the thread moves on.
-	const requestPrint = (prompt: string) => fingerprint(SYSTEM_PROMPT, describeRoute(), prompt);
+	const requestPrint = (prompt: string) => fingerprint(forking() ? FORK_PROMPT : SYSTEM_PROMPT, describeRoute(), prompt);
 
 	const readStored = async (threadId: string): Promise<Stored | undefined> => {
 		const key = `${STORED_PREFIX}${threadId}`;
@@ -279,10 +329,19 @@ export default async function plugin(bb: BbPluginApi) {
 		}
 	};
 
-	const record = (threadId: string, result: string) => {
-		outcomes.push({ threadId, result, at: new Date().toISOString() });
+	const record = (threadId: string, generated: Generated | string) => {
+		const { source, ms, usage } = typeof generated === "string" ? {} : generated;
+		const outcome: Outcome = {
+			threadId,
+			source: source ? describeSource(source) : "-",
+			result: typeof generated === "string" ? generated : outcomeOf(generated),
+			...(ms === undefined ? {} : { ms }),
+			...(usage === undefined ? {} : { usage }),
+			at: new Date().toISOString(),
+		};
+		outcomes.push(outcome);
 		if (outcomes.length > 20) outcomes.shift();
-		if (!disposed) bb.log.info(`${threadId}: ${result}`);
+		if (!disposed) bb.log.info(`${threadId}: [${outcome.source}] ${outcome.result}${ms === undefined ? "" : ` (${ms} ms)`}`);
 	};
 
 	const clear = (threadId: string) => {
@@ -330,7 +389,7 @@ export default async function plugin(bb: BbPluginApi) {
 	const generate = async (
 		threadId: string,
 		options: { automatic: boolean; signal?: AbortSignal },
-	): Promise<{ texts?: string[]; reason: string }> => {
+	): Promise<Generated> => {
 		inFlight.get(threadId)?.abort();
 		const controller = new AbortController();
 		inFlight.set(threadId, controller);
@@ -338,6 +397,9 @@ export default async function plugin(bb: BbPluginApi) {
 		const signals = [controller.signal, AbortSignal.timeout(values.timeoutSeconds * 1000)];
 		if (outerSignal) signals.push(outerSignal);
 		const signal = AbortSignal.any(signals);
+		let source: Source | undefined;
+		const started = performance.now();
+		const elapsed = () => ({ ms: Math.round(performance.now() - started) });
 		try {
 			const { messages, prompt } = await readConversation(threadId, signal);
 			if (!prompt) return { reason: "no completed exchange" };
@@ -352,32 +414,38 @@ export default async function plugin(bb: BbPluginApi) {
 				publish(threadId);
 				return { texts: stored.texts, reason: "shown" };
 			}
-			const raw = await complete(threadId, { system: SYSTEM_PROMPT, prompt, signal });
-			if (inFlight.get(threadId) !== controller) return { reason: "superseded" };
+			source = await sourceFor(threadId, signal);
+			const reply = await complete(threadId, source, { system: SYSTEM_PROMPT, prompt, signal });
+			const run = { source, ...elapsed(), ...(reply.usage ? { usage: reply.usage } : {}) };
+			if (inFlight.get(threadId) !== controller) return { ...run, reason: "superseded" };
+			const raw = reply.text;
 			const texts = normalizeSuggestions(raw);
 			if (texts.length === 0) {
 				await writeStored(threadId, { fingerprint: hash, status: "silent" });
-				return { reason: isEmptyReply(raw) ? "none: the model had nothing to suggest" : `filtered: ${JSON.stringify(raw.trim().slice(0, 120))}` };
+				return {
+					...run,
+					reason: isEmptyReply(raw) ? "none: the model had nothing to suggest" : `filtered: ${JSON.stringify(raw.trim().slice(0, 120))}`,
+				};
 			}
 			// One timestamp: the app tells a restored suggestion from a new one by it.
 			const createdAt = new Date().toISOString();
 			const held: Held = { threadId, texts, createdAt, fingerprint: hash };
 			await writeStored(threadId, { fingerprint: hash, status: "ready", texts, createdAt });
-			if (inFlight.get(threadId) !== controller) return { reason: "superseded" };
+			if (inFlight.get(threadId) !== controller) return { ...run, reason: "superseded" };
 			suggestions.set(threadId, held);
 			publish(threadId);
-			return { texts, reason: "shown" };
+			return { ...run, texts, reason: "shown" };
 		} catch (error) {
-			if (controller.signal.aborted || outerSignal?.aborted) return { reason: "cancelled" };
-			if (signal.aborted) return { reason: "timed out" };
-			return { reason: `failed: ${error instanceof Error ? error.message : String(error)}` };
+			const run = { ...(source ? { source } : {}), ...elapsed() };
+			if (controller.signal.aborted || outerSignal?.aborted) return { ...run, reason: "cancelled" };
+			if (signal.aborted) return { ...run, reason: "timed out" };
+			return { ...run, reason: `failed: ${error instanceof Error ? error.message : String(error)}` };
 		} finally {
 			if (inFlight.get(threadId) === controller) inFlight.delete(threadId);
 		}
 	};
 
-	const outcomeOf = ({ texts, reason }: { texts?: string[]; reason: string }) =>
-		texts ? `shown: ${texts.join(" | ")}` : reason;
+	const outcomeOf = ({ texts, reason }: Generated) => (texts ? `shown: ${texts.join(" | ")}` : reason);
 
 	// Child threads are driven by their parent agent, so a suggestion there
 	// would cost a request nobody reads.
@@ -441,7 +509,7 @@ export default async function plugin(bb: BbPluginApi) {
 			record(thread.id, "skipped: child threads running");
 			return;
 		}
-		void generate(thread.id, { automatic: true }).then((result) => record(thread.id, outcomeOf(result)));
+		void generate(thread.id, { automatic: true }).then((result) => record(thread.id, result));
 	});
 	bb.events.on("thread.active", ({ thread }) => clear(thread.id));
 	bb.events.on("thread.failed", ({ thread }) => clear(thread.id));
@@ -474,6 +542,7 @@ export default async function plugin(bb: BbPluginApi) {
 		"  bb next-prompt show [thread-id] [--json]      Print the current suggestions, best first",
 		"  bb next-prompt suggest [thread-id] [--json]   Generate suggestions now",
 		"  bb next-prompt context [thread-id]            Print the transcript a request would send",
+		"  bb next-prompt source [thread-id]             Print whether a request forks the session, and why not",
 		"  bb next-prompt status [--json]                Show the model route and recent outcomes",
 		"  bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]",
 		"                                                Show, set, or clear the suggestion model",
@@ -485,6 +554,7 @@ export default async function plugin(bb: BbPluginApi) {
 			{ name: "show", summary: "Print a thread's current suggestions", usage: "bb next-prompt show [thread-id] [--json]" },
 			{ name: "suggest", summary: "Generate suggestions for an idle thread now", usage: "bb next-prompt suggest [thread-id] [--json]" },
 			{ name: "context", summary: "Print the transcript a suggestion request would send", usage: "bb next-prompt context [thread-id]" },
+			{ name: "source", summary: "Print whether a request forks the thread's session, and why not", usage: "bb next-prompt source [thread-id]" },
 			{ name: "status", summary: "Show the model route and recent outcomes", usage: "bb next-prompt status [--json]" },
 			{
 				name: "model",
@@ -516,7 +586,7 @@ export default async function plugin(bb: BbPluginApi) {
 					const thread = await bb.sdk.threads.get({ threadId, signal: context.signal });
 					if (thread.status !== "idle") return { exitCode: 1, stderr: `Thread ${threadId} is ${thread.status}; wait until it is idle.` };
 					const result = await generate(threadId, { automatic: false, signal: context.signal });
-					record(threadId, outcomeOf(result));
+					record(threadId, result);
 					if (json) return { exitCode: result.texts ? 0 : 1, stdout: JSON.stringify(result) };
 					return result.texts
 						? { exitCode: 0, stdout: result.texts.join("\n") }
@@ -528,6 +598,12 @@ export default async function plugin(bb: BbPluginApi) {
 					return prompt
 						? { exitCode: 0, stdout: prompt }
 						: { exitCode: 1, stderr: "The thread has no completed exchange yet." };
+				}
+				case "source": {
+					if (!threadId) return needThread;
+					const source = await sourceFor(threadId, context.signal);
+					if (json) return { exitCode: 0, stdout: JSON.stringify(source) };
+					return { exitCode: 0, stdout: source.kind === "fork" ? `${describeSource(source)} in ${source.ref.cwd}` : describeSource(source) };
 				}
 				case "model": {
 					const spec = args[0];
@@ -546,6 +622,7 @@ export default async function plugin(bb: BbPluginApi) {
 				case "status": {
 					const status = {
 						enabled: values.enabled,
+						source: values.source,
 						display: values.display,
 						model: describeRoute(),
 						inFlight: [...inFlight.keys()],
@@ -554,13 +631,17 @@ export default async function plugin(bb: BbPluginApi) {
 					if (json) return { exitCode: 0, stdout: JSON.stringify(status) };
 					const lines = [
 						`enabled: ${status.enabled}`,
+						`source: ${status.source}`,
 						`display: ${status.display}`,
 						`model: ${status.model}`,
 						`in flight: ${status.inFlight.length}`,
 						"recent:",
 						...(status.recent.length === 0
 							? ["  (none)"]
-							: status.recent.map((outcome) => `  ${outcome.at}  ${outcome.threadId}  ${outcome.result}`)),
+							: status.recent.map(
+									(outcome) =>
+										`  ${outcome.at}  ${outcome.threadId}  [${outcome.source}]  ${outcome.result}${outcome.ms === undefined ? "" : `  (${outcome.ms} ms${outcome.usage ? `; ${outcome.usage}` : ""})`}`,
+								)),
 					];
 					return { exitCode: 0, stdout: lines.join("\n") };
 				}
