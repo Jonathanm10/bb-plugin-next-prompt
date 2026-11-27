@@ -62,9 +62,10 @@ function host() {
 					timelinePage: { hasOlderRows: false, olderCursor: null },
 				}),
 				events: {
-					list: async () => [
-						{ id: "e", seq: 3, type: "thread/identity", threadId: T, scope: { kind: "thread" }, createdAt: 0, data: { providerThreadId: SESSION } },
-					],
+					list: async (args) =>
+						args.types?.[0] === "thread/identity"
+							? [{ id: "e", seq: 3, type: "thread/identity", threadId: T, scope: { kind: "thread" }, createdAt: 0, data: { providerThreadId: SESSION } }]
+							: [],
 				},
 			},
 			environments: { get: async () => ({ hostId, path: workdir }) as never },
@@ -79,7 +80,7 @@ test("suggest on a Claude Code thread forks its session in the environment's dir
 	const result = await current.harness.runCli(["suggest", T, "--json"]);
 	const parsed = JSON.parse(result.stdout) as { texts: string[]; source: unknown };
 	assert.deepEqual(parsed.texts, ["add reviewers to the PR"]);
-	assert.deepEqual(parsed.source, { kind: "fork", ref: { provider: "claude-code", sessionId: SESSION, cwd: workdir } });
+	assert.deepEqual(parsed.source, { kind: "fork", ref: { provider: "claude-code", sessionId: SESSION, cwd: workdir, model: null } });
 
 	const call = JSON.parse(await readFile(log, "utf8")) as {
 		argv: string[];

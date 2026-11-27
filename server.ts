@@ -7,11 +7,11 @@ import { z } from "zod";
 import {
 	API_FORMATS,
 	DEFAULT_SELECTION,
-	FORK_DEFAULTS,
 	FORK_PROMPT,
 	completeWithApi,
 	completeWithClaude,
 	completeWithCodex,
+	forkDefault,
 	forkWithClaude,
 	forkWithCodex,
 	type ApiFormat,
@@ -20,7 +20,7 @@ import {
 	type ModelSelection,
 } from "./backends.ts";
 import { SUGGESTION_CHANGED } from "./shared.ts";
-import { FORK_PROVIDERS, describeSource, resolveSource, type ForkProvider, type Source } from "./source.ts";
+import { describeSource, resolveSource, type SessionRef, type Source } from "./source.ts";
 import { conversationMessages } from "./suggest.ts";
 import {
 	SYSTEM_PROMPT,
@@ -195,9 +195,8 @@ export default async function plugin(bb: BbPluginApi) {
 
 	const forking = () => values.source === "session-fork" && (values.apiFormat as ApiFormat) === "off";
 
-	/** The picked model when it belongs to the forked session's provider, else that provider's default. */
-	const forkSelection = (provider: ForkProvider): ModelSelection =>
-		selection?.providerId === provider ? selection : FORK_DEFAULTS[provider];
+	const forkSelection = (ref: SessionRef): ModelSelection =>
+		selection?.providerId === ref.provider ? selection : forkDefault(ref);
 
 	/** What answers a transcript request. */
 	const describeTranscriptRoute = (): string => {
@@ -211,11 +210,9 @@ export default async function plugin(bb: BbPluginApi) {
 	/** One line naming what answers the next request, for status output. */
 	const describeRoute = (): string => {
 		if (!forking()) return describeTranscriptRoute();
-		const forks = FORK_PROVIDERS.map((provider) => {
-			const active = forkSelection(provider);
-			return `${provider}: ${active.model} @ ${active.reasoningLevel}`;
-		});
-		return `session fork (${forks.join("; ")}), else transcript via ${describeTranscriptRoute()}`;
+		const fork = (provider: SessionRef["provider"], fallback: string) =>
+			selection?.providerId === provider ? `${provider}: ${selection.model} @ ${selection.reasoningLevel}` : `${provider}: ${fallback}`;
+		return `session fork (${fork("claude-code", "claude-haiku-5-5 @ low")}; ${fork("codex", "the session's model @ low")}), else transcript via ${describeTranscriptRoute()}`;
 	};
 
 	const sourceFor = (threadId: string, signal?: AbortSignal): Promise<Source> => {
@@ -267,7 +264,7 @@ export default async function plugin(bb: BbPluginApi) {
 	const complete = async (threadId: string, source: Source, request: CompletionRequest): Promise<ForkReply> => {
 		if (source.kind === "fork") {
 			const { ref } = source;
-			const active = forkSelection(ref.provider);
+			const active = forkSelection(ref);
 			return ref.provider === "claude-code"
 				? forkWithClaude(values.claudePath.trim() || "claude", ref, active, request.signal)
 				: forkWithCodex(values.codexPath.trim() || "codex", ref, active, request.signal);
