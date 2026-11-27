@@ -16,7 +16,7 @@ const fs = require("node:fs");
 let stdin = "";
 process.stdin.on("data", (chunk) => (stdin += chunk));
 process.stdin.on("end", () => {
-	fs.writeFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), stdin, claudecode: process.env.CLAUDECODE ?? null }));
+	fs.writeFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), stdin, claudecode: process.env.CLAUDECODE ?? null, caching: process.env.DISABLE_PROMPT_CACHING ?? null }));
 	process.stdout.write(JSON.stringify({ is_error: false, result: '{"suggestions": ["add reviewers to the PR"]}', usage: { input_tokens: 3, cache_creation_input_tokens: 500, cache_read_input_tokens: 0, output_tokens: 12 } }));
 });
 `;
@@ -81,12 +81,19 @@ test("suggest on a Claude Code thread forks its session in the environment's dir
 	assert.deepEqual(parsed.texts, ["add reviewers to the PR"]);
 	assert.deepEqual(parsed.source, { kind: "fork", ref: { provider: "claude-code", sessionId: SESSION, cwd: workdir } });
 
-	const call = JSON.parse(await readFile(log, "utf8")) as { argv: string[]; cwd: string; stdin: string; claudecode: string | null };
+	const call = JSON.parse(await readFile(log, "utf8")) as {
+		argv: string[];
+		cwd: string;
+		stdin: string;
+		claudecode: string | null;
+		caching: string | null;
+	};
 	assert.equal(call.cwd, workdir);
 	assert.equal(call.argv[call.argv.indexOf("--resume") + 1], SESSION);
 	assert.equal(call.argv[call.argv.indexOf("--model") + 1], "claude-haiku-5-5");
 	assert.match(call.stdin, /Predict the next message the user will send/);
 	assert.equal(call.claudecode, null, "the server's own agent session does not leak into the fork");
+	assert.equal(call.caching, "1", "a fork's cache would never be read back");
 
 	const status = (await current.harness.runCli(["status"])).stdout;
 	assert.match(status, new RegExp(`\\[fork claude-code ${SESSION}\\]  shown: add reviewers to the PR  \\(\\d+ ms; in 3, cache write 500`));
