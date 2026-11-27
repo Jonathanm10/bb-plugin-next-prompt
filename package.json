@@ -1,5 +1,5 @@
 {
-  "name": "bb-plugin-next-prompt",
+  "name": "bb-plugin-next-prompt-fork",
   "version": "0.4.0",
   "type": "module",
   "engines": {
@@ -7,7 +7,7 @@
     "bbPluginSdk": ">=0.6.15"
   },
   "bb": {
-    "name": "Next Prompt",
+    "name": "Next Prompt (session fork)",
     "description": "Suggests the next prompt you are likely to type after each finished turn.",
     "branding": {
       "icon": "CornerDownRight"
