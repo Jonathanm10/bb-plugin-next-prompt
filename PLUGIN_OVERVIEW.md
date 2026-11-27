@@ -13,9 +13,12 @@ See the instruction you were about to type before you type it.
 
 ## How it works
 
-When a visible top-level thread goes idle, the plugin sends the first request
-and the newest user and assistant messages (no tool output) to a model, Sonnet
-by default. It keeps the short suggestions the model returns as JSON until the
+When a visible top-level thread goes idle, the plugin forks the thread's own
+Claude Code or Codex session, so the model sees everything the agent saw, and
+asks it for your next message: Haiku 5.5 for Claude Code, the session's model
+for Codex. The fork writes no session file. Other providers, and sessions on
+another machine, send the first request and the newest user and assistant
+messages (no tool output) to a model, Sonnet by default. It keeps the short suggestions the model returns as JSON until the
 thread moves on, across reloads and restarts.
 Nothing is written to the thread or the agent's context.
 

@@ -15,6 +15,7 @@ adding prompt-shaped lines to its own messages.
 bb next-prompt show [thread-id] [--json]      # current suggestions, exit 1 when none
 bb next-prompt suggest [thread-id] [--json]   # generate now; the thread must be idle
 bb next-prompt context [thread-id]            # the transcript a request sends
+bb next-prompt source [thread-id] [--json]    # fork or transcript for this thread, and why
 bb next-prompt status [--json]                # model route, last 10 outcomes
 bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]
 ```
@@ -22,6 +23,13 @@ bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]
 Inside a thread, the thread id defaults to the current thread. The current
 thread is busy while you run, so `suggest` on it fails; use it on another
 thread.
+
+With the `source` setting at `session-fork` (the default), a Claude Code or
+Codex thread whose session lives on the bb server's machine gets its
+suggestions from a throwaway fork of that session: the CLI resumes it with no
+tools and writes no session file. Other threads read the transcript.
+`status` shows the route of each run in brackets: `[fork <provider> <session>]`
+or `[transcript: <reason>]`, followed by the time and token use.
 
 To diagnose a missing suggestion, run `bb next-prompt status` and read the
 outcome for the thread:

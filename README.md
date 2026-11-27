@@ -1,6 +1,13 @@
-# Next Prompt for bb
+# Next Prompt (session fork) for bb
 
-A [bb](https://getbb.app) plugin that predicts the instructions you are likely
+A fork of [Next Prompt](https://github.com/CrazyCoder/bb-plugin-next-prompt)
+that predicts your next prompt the way T3 Code does: it forks the thread's own
+Claude Code or Codex session and asks it what you will type next, then shows
+the best answer as grey text in the empty composer. Press **Tab** to take it.
+It installs as `next-prompt-fork`, beside the original, and keeps the
+`bb next-prompt` command. See [Session fork](#session-fork).
+
+The original plugin's description follows. It predicts the instructions you are likely
 to type next, after each finished turn in a thread, and shows up to three of
 them, best first, as numbered cards above the composer:
 
@@ -37,6 +44,47 @@ The prompt, the transcript excerpt and the reply checks come from
 [next-prompt-core](https://github.com/CrazyCoder/next-prompt-core), shared with
 [claude-next-prompt](https://github.com/CrazyCoder/claude-next-prompt). This
 plugin holds the generated copy in `vendor/`.
+
+## Session fork
+
+With `source` set to `session-fork` (the default), a request for a Claude Code
+or Codex thread runs the agent's own CLI on a throwaway copy of the thread's
+session, in the thread's working directory. The model sees everything the agent
+saw, tool output included, and gets one extra message asking for the next
+prompt as JSON:
+
+| Provider | What runs |
+| --- | --- |
+| Claude Code | `claude -p --resume <session> --fork-session --no-session-persistence --max-turns 1 --tools "" --strict-mcp-config --setting-sources ""`, on Haiku 5.5 with thinking off and prompt caching off. No tools, MCP servers, hooks or saved session. |
+| Codex | `codex exec --ephemeral --ignore-user-config --ignore-rules --sandbox read-only … fork <session> -`, on the session's own model at low effort. No MCP servers and no saved rollout. |
+
+The session id comes from the thread's newest `thread/identity` event, the
+working directory from its environment, and the Codex model from its newest
+turn request. A request reads the transcript instead, as described below, for
+other providers, for an environment on another machine than the bb server, for
+a session file the server cannot find, with the HTTP API override on, or with
+`source` set to `transcript`. `bb next-prompt source <thread>` prints the
+route for one thread and, for the transcript, why.
+
+The forked session file is never written: its sha256 was the same before and
+after every run below. A model picked under Suggestion model is used for forks
+only when it belongs to the thread's provider.
+
+Measured on one Mac, 2026-11-27, through `bb next-prompt suggest`, three runs
+each. Time is the plugin's own, from reading the thread to the parsed reply:
+
+| Thread | Session size | Time | Cost or tokens | Result |
+| --- | --- | --- | --- | --- |
+| Claude Code, Haiku 5.5 | 59,917 tokens | 3.2-3.4 s | $0.0063 per run (CLI `costUSD`) | 3 suggestions every run, the assistant's "add reviewers to PR 16366" among them |
+| Claude Code, Haiku 5.5 | 150,073 tokens | 4.1-4.5 s | $0.076 per run | 3 suggestions every run |
+| Codex, gpt-6.2-sol at low | 61,102 tokens | 6.3-8.5 s | 61,056 of 61,102 input tokens cached, 26-28 output | the parent agent's actual next message, every run |
+
+Two choices came from measurements. Prompt caching is off for Claude forks: a
+fork's cache entry ends in the fork's own message, so the next turn's fork
+never reads it, and the write costs twice plain input ($0.1036 with caching,
+$0.0549 without, on a 107k-token session, same latency). Codex forks use the
+session's model because `gpt-6-luna`, Codex's cheapest, returned nothing on 5
+of 5 forks of real threads.
 
 ## When suggestions are made
 
@@ -112,7 +160,8 @@ picker above it, not here.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Suggest automatically after each turn. `bb next-prompt suggest` works either way. |
-| `display` | `cards` | `cards`: numbered cards above the composer. `ghost`: the best suggestion as grey text inside the empty composer, dismissed with Esc. `both`: cards and grey text. Applies at once. |
+| `source` | `session-fork` | `session-fork`: fork the thread's Claude Code or Codex session (see [Session fork](#session-fork)), else read the transcript. `transcript`: always read the transcript. |
+| `display` | `ghost` | `cards`: numbered cards above the composer. `ghost`: the best suggestion as grey text inside the empty composer, dismissed with Esc. `both`: cards and grey text. Applies at once. |
 | `cardClick` | `insert` | `insert` puts a clicked card's text in the draft. `send` sends it at once. |
 | `prefillBest` | `false` | With `display` set to `both`, puts the best suggestion in the empty composer as real text. Nothing is sent. |
 | `apiFormat` | `off` | `anthropic` or `openai` sends every request to the HTTP API below instead of the picked model. |
@@ -129,6 +178,7 @@ picker above it, not here.
 bb next-prompt show [thread-id] [--json]      # current suggestions, one per line
 bb next-prompt suggest [thread-id] [--json]   # generate now for an idle thread
 bb next-prompt context [thread-id]            # the transcript a request would send
+bb next-prompt source [thread-id] [--json]    # fork or transcript for this thread, and why
 bb next-prompt status [--json]                # model route and the last outcomes
 bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]
 ```
@@ -140,7 +190,11 @@ defaults to `low`. `reset` returns to the default.
 
 Inside a bb thread the thread id defaults to the current thread. With `--json`,
 `show` and `suggest` give the list as `texts`.
-`status` lists why recent requests showed nothing: `none` (the model chose
+`status` prints each recent run's source in brackets, such as
+`[fork claude-code <session>]` or `[transcript: session lives on host_…, not
+this server's machine]`, then the result, the time and the token use the CLI
+reported. Codex reports totals for the whole session, forked history included.
+It also lists why recent requests showed nothing: `none` (the model chose
 silence), `filtered` (a reply that failed the checks, with its text), `timed
 out`, `cancelled` (the thread moved on first), `skipped: short answer`,
 `skipped: queued messages`, `skipped: child threads running`, `unchanged:
