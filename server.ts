@@ -18,8 +18,10 @@ import {
 	type CompletionRequest,
 	type ForkReply,
 	type ModelSelection,
+	KILL_GRACE_MS,
 } from "./backends.ts";
 import { SUGGESTION_CHANGED } from "./shared.ts";
+import { createLimiter, settleBy } from "./limit.ts";
 import { describeSource, resolveSource, type SessionRef, type Source } from "./source.ts";
 import { conversationMessages } from "./suggest.ts";
 import {
@@ -95,6 +97,14 @@ type Held = Suggestion & { fingerprint: string };
 const MAX_TIMELINE_PAGES = 5;
 /** A shorter answer leaves nothing to follow up on. */
 const MIN_ANSWER_CHARS = 20;
+/** Suggestion requests running at once; the rest wait in order. */
+const MAX_CONCURRENT_REQUESTS = 2;
+/**
+ * How long after its deadline a request may hold its slot while it stops: a
+ * CLI gets SIGKILL after KILL_GRACE_MS, a worker thread a stop call with the
+ * same deadline. Work still running after that loses its slot.
+ */
+const SLOT_GRACE_MS = KILL_GRACE_MS + 1_000;
 const MODEL_SELECTION_KEY = "model-selection";
 const STORED_PREFIX = "suggestion:";
 /** A child in any of these is queued, starting or running, so its parent is not done. */
@@ -255,9 +265,25 @@ export default async function plugin(bb: BbPluginApi) {
 				signal: request.signal,
 			});
 			return (await bb.sdk.threads.output({ threadId: worker.id, signal: request.signal })).output ?? "";
+		} catch (error) {
+			// A cancelled or timed-out worker may still be running. Stop it and wait
+			// until bb reports it idle, within the grace, before its slot passes on.
+			const grace = AbortSignal.timeout(KILL_GRACE_MS);
+			await bb.sdk.threads
+				.stop({ threadId: worker.id, signal: grace })
+				.catch(() => {})
+				.then(() => bb.sdk.threads.wait({ threadId: worker.id, status: "idle", timeoutMs: KILL_GRACE_MS, signal: grace }))
+				.catch(() => {});
+			throw error;
 		} finally {
-			await bb.sdk.threads.archive({ threadId: worker.id }).catch(() => {});
-			await bb.sdk.threads.stop({ threadId: worker.id }).catch(() => {});
+			// Runs after a timeout too, so it gets its own deadline. Not awaited:
+			// the worker is done or stopping, and the request slot covers the model only.
+			const cleanup = AbortSignal.timeout(KILL_GRACE_MS);
+			void bb.sdk.threads
+				.archive({ threadId: worker.id, signal: cleanup })
+				.catch(() => {})
+				.then(() => bb.sdk.threads.stop({ threadId: worker.id, signal: cleanup }))
+				.catch(() => {});
 		}
 	};
 
@@ -383,6 +409,10 @@ export default async function plugin(bb: BbPluginApi) {
 	 * takes a stored record for the same conversation instead of a new request,
 	 * and asks nothing after a short answer.
 	 */
+	// Each request resends a whole session: when many threads go idle together,
+	// two run and the rest wait their turn.
+	const requests = createLimiter(MAX_CONCURRENT_REQUESTS);
+
 	const generate = async (
 		threadId: string,
 		options: { automatic: boolean; signal?: AbortSignal },
@@ -391,9 +421,11 @@ export default async function plugin(bb: BbPluginApi) {
 		const controller = new AbortController();
 		inFlight.set(threadId, controller);
 		const outerSignal = options.signal;
-		const signals = [controller.signal, AbortSignal.timeout(values.timeoutSeconds * 1000)];
-		if (outerSignal) signals.push(outerSignal);
-		const signal = AbortSignal.any(signals);
+		const cancelled = outerSignal ? AbortSignal.any([controller.signal, outerSignal]) : controller.signal;
+		// Restarted once a request slot is free: time spent waiting is not the request's.
+		const deadline = () => AbortSignal.any([cancelled, AbortSignal.timeout(values.timeoutSeconds * 1000)]);
+		let signal = deadline();
+		let release: (() => void) | undefined;
 		let source: Source | undefined;
 		const started = performance.now();
 		const elapsed = () => ({ ms: Math.round(performance.now() - started) });
@@ -401,7 +433,7 @@ export default async function plugin(bb: BbPluginApi) {
 			const { messages, prompt } = await readConversation(threadId, signal);
 			if (!prompt) return { reason: "no completed exchange" };
 			if (options.automatic && lastAnswer(messages).length < MIN_ANSWER_CHARS) return { reason: "skipped: short answer" };
-			const hash = requestPrint(prompt);
+			let hash = requestPrint(prompt);
 			restored.add(threadId);
 			const stored = options.automatic ? await readStored(threadId) : undefined;
 			if (inFlight.get(threadId) !== controller) return { reason: "superseded" };
@@ -411,8 +443,27 @@ export default async function plugin(bb: BbPluginApi) {
 				publish(threadId);
 				return { texts: stored.texts, reason: "shown" };
 			}
+			// Outside the slot: a slow lookup runs no model.
+			let route = describeRoute();
 			source = await sourceFor(threadId, signal);
-			const reply = await complete(threadId, source, { system: SYSTEM_PROMPT, prompt, signal });
+			release = await requests.acquire(cancelled);
+			signal = deadline();
+			// The routing settings can change during the lookup or the wait: look
+			// again until they hold still, so the source, the fingerprint and the
+			// model all follow one route.
+			while (describeRoute() !== route) {
+				route = describeRoute();
+				source = await sourceFor(threadId, signal);
+			}
+			// Same tick as complete() below, which reads the settings when called.
+			hash = requestPrint(prompt);
+			const work = complete(threadId, source, { system: SYSTEM_PROMPT, prompt, signal });
+			// The slot covers the model call only, and passes on once that has stopped,
+			// or a grace after the deadline if it never does.
+			const slot = release;
+			release = undefined;
+			void settleBy(work, signal, SLOT_GRACE_MS).catch(() => {}).finally(slot);
+			const reply = await settleBy(work, signal, 0);
 			const run = { source, ...elapsed(), ...(reply.usage ? { usage: reply.usage } : {}) };
 			if (inFlight.get(threadId) !== controller) return { ...run, reason: "superseded" };
 			const raw = reply.text;
@@ -438,6 +489,7 @@ export default async function plugin(bb: BbPluginApi) {
 			if (signal.aborted) return { ...run, reason: "timed out" };
 			return { ...run, reason: `failed: ${error instanceof Error ? error.message : String(error)}` };
 		} finally {
+			release?.();
 			if (inFlight.get(threadId) === controller) inFlight.delete(threadId);
 		}
 	};
@@ -536,27 +588,27 @@ export default async function plugin(bb: BbPluginApi) {
 
 	const usage = [
 		"Usage:",
-		"  bb next-prompt show [thread-id] [--json]      Print the current suggestions, best first",
-		"  bb next-prompt suggest [thread-id] [--json]   Generate suggestions now",
-		"  bb next-prompt context [thread-id]            Print the transcript a request would send",
-		"  bb next-prompt source [thread-id]             Print whether a request forks the session, and why not",
-		"  bb next-prompt status [--json]                Show the model route and recent outcomes",
-		"  bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]",
+		"  bb next-prompt-fork show [thread-id] [--json]      Print the current suggestions, best first",
+		"  bb next-prompt-fork suggest [thread-id] [--json]   Generate suggestions now",
+		"  bb next-prompt-fork context [thread-id]            Print the transcript a request would send",
+		"  bb next-prompt-fork source [thread-id]             Print whether a request forks the session, and why not",
+		"  bb next-prompt-fork status [--json]                Show the model route and recent outcomes",
+		"  bb next-prompt-fork model [<provider>/<model>[@<reasoning>] | reset]",
 		"                                                Show, set, or clear the suggestion model",
 	].join("\n");
 	bb.cli.register({
-		name: "next-prompt",
+		name: "next-prompt-fork",
 		summary: "Show or generate next-prompt suggestions for BB threads",
 		commands: [
-			{ name: "show", summary: "Print a thread's current suggestions", usage: "bb next-prompt show [thread-id] [--json]" },
-			{ name: "suggest", summary: "Generate suggestions for an idle thread now", usage: "bb next-prompt suggest [thread-id] [--json]" },
-			{ name: "context", summary: "Print the transcript a suggestion request would send", usage: "bb next-prompt context [thread-id]" },
-			{ name: "source", summary: "Print whether a request forks the thread's session, and why not", usage: "bb next-prompt source [thread-id]" },
-			{ name: "status", summary: "Show the model route and recent outcomes", usage: "bb next-prompt status [--json]" },
+			{ name: "show", summary: "Print a thread's current suggestions", usage: "bb next-prompt-fork show [thread-id] [--json]" },
+			{ name: "suggest", summary: "Generate suggestions for an idle thread now", usage: "bb next-prompt-fork suggest [thread-id] [--json]" },
+			{ name: "context", summary: "Print the transcript a suggestion request would send", usage: "bb next-prompt-fork context [thread-id]" },
+			{ name: "source", summary: "Print whether a request forks the thread's session, and why not", usage: "bb next-prompt-fork source [thread-id]" },
+			{ name: "status", summary: "Show the model route and recent outcomes", usage: "bb next-prompt-fork status [--json]" },
 			{
 				name: "model",
 				summary: "Show, set, or clear the suggestion model (same as the settings picker)",
-				usage: "bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]",
+				usage: "bb next-prompt-fork model [<provider>/<model>[@<reasoning>] | reset]",
 			},
 		],
 		async run(argv, context) {
@@ -623,6 +675,7 @@ export default async function plugin(bb: BbPluginApi) {
 						display: values.display,
 						model: describeRoute(),
 						inFlight: [...inFlight.keys()],
+						waiting: requests.waiting,
 						recent: outcomes.slice(-10),
 					};
 					if (json) return { exitCode: 0, stdout: JSON.stringify(status) };
@@ -631,7 +684,7 @@ export default async function plugin(bb: BbPluginApi) {
 						`source: ${status.source}`,
 						`display: ${status.display}`,
 						`model: ${status.model}`,
-						`in flight: ${status.inFlight.length}`,
+						`in flight: ${status.inFlight.length}${status.waiting ? ` (${status.waiting} waiting for a request slot)` : ""}`,
 						"recent:",
 						...(status.recent.length === 0
 							? ["  (none)"]

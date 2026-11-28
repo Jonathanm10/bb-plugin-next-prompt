@@ -40,7 +40,7 @@ export interface CompletionRequest {
 }
 
 const MAX_OUTPUT_CHARS = 1_000_000;
-/** bb reasoning level → `claude --effort`. Low is absent: it turns thinking off instead. */
+/** bb reasoning level → `claude --effort`. Low and unknown levels are absent: see claudeReasoning. */
 const CLAUDE_EFFORTS: Record<string, string> = {
 	medium: "medium",
 	high: "high",
@@ -59,10 +59,40 @@ const CODEX_EFFORTS: Record<string, string> = {
 	ultra: "xhigh",
 };
 
-const claudeEffort = (level: string) => (Object.hasOwn(CLAUDE_EFFORTS, level) ? CLAUDE_EFFORTS[level] : undefined);
+/** Variables that would override the effort and thinking a Claude call asks for. */
+const CLAUDE_REASONING_VARIABLES = ["CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS"];
+
+/**
+ * Flags and variables for a reasoning level. Below medium, low effort with
+ * thinking off: Claude Code 2.1.332 ignores MAX_THINKING_TOKENS=0 and, without
+ * --effort, sends medium effort with adaptive thinking.
+ */
+export function claudeReasoning(level: string): { args: string[]; env: Record<string, string> } {
+	return Object.hasOwn(CLAUDE_EFFORTS, level)
+		? { args: ["--effort", CLAUDE_EFFORTS[level]], env: {} }
+		: { args: ["--effort", "low"], env: { CLAUDE_CODE_DISABLE_THINKING: "1" } };
+}
+
+/**
+ * The environment for a Claude call at a reasoning level. Claude Code 2.1.332
+ * lets an inherited CLAUDE_CODE_EFFORT_LEVEL win over --effort, so inherited
+ * reasoning variables are dropped before the level's own are set.
+ */
+export function claudeEnv(base: NodeJS.ProcessEnv, level: string): NodeJS.ProcessEnv {
+	const env = Object.fromEntries(Object.entries(base).filter(([name]) => !CLAUDE_REASONING_VARIABLES.includes(name)));
+	return { ...env, ...claudeReasoning(level).env };
+}
 const codexEffort = (level: string) => (Object.hasOwn(CODEX_EFFORTS, level) ? CODEX_EFFORTS[level] : "low");
 
-function run(
+/** How long a CLI has to exit after SIGTERM before it gets SIGKILL. */
+export const KILL_GRACE_MS = 2_000;
+
+/**
+ * Runs a CLI and resolves with its stdout. On abort the CLI gets SIGTERM, then
+ * SIGKILL after KILL_GRACE_MS, and the promise rejects only once it has
+ * exited, so a request slot is never handed on while the CLI still runs.
+ */
+export function run(
 	command: string,
 	args: string[],
 	stdin: string,
@@ -70,25 +100,45 @@ function run(
 	signal: AbortSignal,
 	env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
+	if (signal.aborted) return Promise.reject(signal.reason);
 	return new Promise((resolve, reject) => {
 		const child = spawn(command, args, {
 			cwd,
-			signal,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		let stdout = "";
 		let stderr = "";
+		let killer: NodeJS.Timeout | undefined;
+		let settled = false;
+		const settle = (outcome: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(killer);
+			signal.removeEventListener("abort", abort);
+			outcome();
+		};
+		const abort = () => {
+			child.kill("SIGTERM");
+			killer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+			killer.unref?.();
+		};
+		signal.addEventListener("abort", abort, { once: true });
 		child.stdout.on("data", (chunk: Buffer) => {
 			if (stdout.length < MAX_OUTPUT_CHARS) stdout += chunk.toString("utf8");
 		});
 		child.stderr.on("data", (chunk: Buffer) => {
 			if (stderr.length < 4_000) stderr += chunk.toString("utf8");
 		});
-		child.on("error", reject);
+		child.on("error", (error) => settle(() => reject(error)));
+		// After an abort, exit is enough: a grandchild holding the pipes open would delay close.
+		child.on("exit", () => {
+			if (signal.aborted) settle(() => reject(signal.reason));
+		});
 		child.on("close", (code) => {
-			if (code === 0) resolve(stdout);
-			else reject(new Error(`${command} exited ${code}: ${stderr.trim() || stdout.trim().slice(0, 500)}`));
+			if (signal.aborted) settle(() => reject(signal.reason));
+			else if (code === 0) settle(() => resolve(stdout));
+			else settle(() => reject(new Error(`${command} exited ${code}: ${stderr.trim() || stdout.trim().slice(0, 500)}`)));
 		});
 		child.stdin.on("error", () => {});
 		child.stdin.end(stdin);
@@ -106,12 +156,11 @@ export async function completeWithClaude(
 	selection: ModelSelection,
 	request: CompletionRequest,
 ): Promise<string> {
-	const effort = claudeEffort(selection.reasoningLevel);
-	const thinking = effort !== undefined;
+	const reasoning = claudeReasoning(selection.reasoningLevel);
 	const args = [
 		"-p",
 		"--model", selection.model,
-		...(effort ? ["--effort", effort] : []),
+		...reasoning.args,
 		"--tools", "",
 		"--strict-mcp-config",
 		"--setting-sources", "",
@@ -120,7 +169,7 @@ export async function completeWithClaude(
 		"--system-prompt", request.system,
 		"--output-format", "json",
 	];
-	const stdout = await run(claudePath, args, request.prompt, tmpdir(), request.signal, thinking ? process.env : { ...process.env, MAX_THINKING_TOKENS: "0" });
+	const stdout = await run(claudePath, args, request.prompt, tmpdir(), request.signal, claudeEnv(process.env, selection.reasoningLevel));
 	const result = JSON.parse(stdout) as { result?: unknown; is_error?: unknown };
 	if (result.is_error === true || typeof result.result !== "string") {
 		throw new Error(`claude: ${String(result.result ?? "no result")}`);
@@ -220,14 +269,13 @@ export function forkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 /** `claude -p` on a throwaway fork of the session: one turn, no tools, MCP servers, hooks or saved session. */
 export function claudeForkArgs(ref: SessionRef, selection: ModelSelection): string[] {
-	const effort = claudeEffort(selection.reasoningLevel);
 	return [
 		"-p",
 		"--resume", ref.sessionId,
 		"--fork-session",
 		"--no-session-persistence",
 		"--model", selection.model,
-		...(effort ? ["--effort", effort] : []),
+		...claudeReasoning(selection.reasoningLevel).args,
 		"--max-turns", "1",
 		"--tools", "",
 		"--strict-mcp-config",
@@ -272,8 +320,7 @@ export async function forkWithClaude(
 	// The session's own cache is keyed to its tools and model, and a fork's cache
 	// ends in FORK_PROMPT, which the next turn's history pushes out of place. A
 	// cache write is never read back, and costs twice plain input.
-	const env: NodeJS.ProcessEnv = { ...forkEnv(process.env), DISABLE_PROMPT_CACHING: "1" };
-	if (claudeEffort(selection.reasoningLevel) === undefined) env.MAX_THINKING_TOKENS = "0";
+	const env: NodeJS.ProcessEnv = { ...claudeEnv(forkEnv(process.env), selection.reasoningLevel), DISABLE_PROMPT_CACHING: "1" };
 	const stdout = await run(claudePath, claudeForkArgs(ref, selection), FORK_PROMPT, ref.cwd, signal, env);
 	const result = JSON.parse(stdout) as {
 		result?: unknown;

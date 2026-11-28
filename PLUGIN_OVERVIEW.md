@@ -9,7 +9,7 @@ See the instruction you were about to type before you type it.
   one. Nothing is sent without your action.
 - Silence when there is nothing to suggest: no "push it" after a commit, no
   "check the build" while the agent says it is running.
-- `bb next-prompt` to show, generate, and debug suggestions.
+- `bb next-prompt-fork` to show, generate, and debug suggestions.
 
 ## How it works
 

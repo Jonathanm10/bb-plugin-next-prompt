@@ -5,7 +5,7 @@ that predicts your next prompt the way T3 Code does: it forks the thread's own
 Claude Code or Codex session and asks it what you will type next, then shows
 the best answer as grey text in the empty composer. Press **Tab** to take it.
 It installs as `next-prompt-fork`, beside the original, and keeps the
-`bb next-prompt` command. See [Session fork](#session-fork).
+`bb next-prompt-fork` command. See [Session fork](#session-fork).
 
 The original plugin's description follows. It predicts the instructions you are likely
 to type next, after each finished turn in a thread, and shows up to three of
@@ -55,22 +55,36 @@ prompt as JSON:
 
 | Provider | What runs |
 | --- | --- |
-| Claude Code | `claude -p --resume <session> --fork-session --no-session-persistence --max-turns 1 --tools "" --strict-mcp-config --setting-sources ""`, on Haiku 5.5 with thinking off and prompt caching off. No tools, MCP servers, hooks or saved session. |
+| Claude Code | `claude -p --resume <session> --fork-session --no-session-persistence --max-turns 1 --tools "" --strict-mcp-config --setting-sources ""`, on Haiku 5.5 at `--effort low` with thinking off (`CLAUDE_CODE_DISABLE_THINKING=1`) and prompt caching off. No tools, MCP servers, hooks or saved session. |
 | Codex | `codex exec --ephemeral --ignore-user-config --ignore-rules --sandbox read-only … fork <session> -`, on the session's own model at low effort. No MCP servers and no saved rollout. |
 
 The session id comes from the thread's newest `thread/identity` event, the
 working directory from its environment, and the Codex model from its newest
 turn request. A request reads the transcript instead, as described below, for
 other providers, for an environment on another machine than the bb server, for
-a session file the server cannot find, with the HTTP API override on, or with
-`source` set to `transcript`. `bb next-prompt source <thread>` prints the
+a session file the server cannot find, for a Codex session whose rollout names
+a `model_provider` other than `openai` or a Codex config (yours, or a
+project's `.codex/config.toml`) that sets `openai_base_url`,
+`chatgpt_base_url` or `model_providers.openai` (the fork ignores user config,
+so it would send that session to OpenAI), with the HTTP API override on, or with
+`source` set to `transcript`. `bb next-prompt-fork source <thread>` prints the
 route for one thread and, for the transcript, why.
+
+At most two requests run at once, fork or transcript; when more threads go
+idle together the rest wait in order, and `timeoutSeconds` starts once a
+request's turn comes. A slot covers the model call only, not the session
+lookup or saving the reply; the one exception is a second lookup when the
+routing settings changed while the request waited. On timeout or cancel a CLI gets SIGTERM, then
+SIGKILL two seconds later, and a worker thread is stopped; the slot passes on
+once that is done, or three seconds after the deadline at the latest. `status` shows how many are waiting. Inherited
+`CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_DISABLE_THINKING` and
+`MAX_THINKING_TOKENS` are dropped, so the reasoning level picked here wins.
 
 The forked session file is never written: its sha256 was the same before and
 after every run below. A model picked under Suggestion model is used for forks
 only when it belongs to the thread's provider.
 
-Measured on one Mac, 2026-11-27, through `bb next-prompt suggest`, three runs
+Measured on one Mac, 2026-11-27, through `bb next-prompt-fork suggest`, three runs
 each. Time is the plugin's own, from reading the thread to the parsed reply:
 
 | Thread | Session size | Time | Cost or tokens | Result |
@@ -99,7 +113,7 @@ Tool calls, commands and their output are never sent. Hidden threads, child
 threads (their parent agent writes the next message), threads with queued
 messages, threads whose last turn failed, and parents with child threads that
 are queued, starting or running (a parent usually runs again when its children
-report back, and gets a suggestion then) get no suggestion; `bb next-prompt
+report back, and gets a suggestion then) get no suggestion; `bb next-prompt-fork
 suggest` still works on any idle thread.
 
 What to suggest is the prompt's decision. The model answers with JSON,
@@ -116,7 +130,7 @@ request; any change makes a new one.
 ## Model
 
 Pick the provider and model under Settings → Plugins → Next Prompt with bb's
-own provider/model picker, or with `bb next-prompt model`. With no saved
+own provider/model picker, or with `bb next-prompt-fork model`. With no saved
 choice, suggestions use Claude Code's `claude-sonnet-5-5` at low reasoning; bb's
 own default model is usually too heavy to run after every turn.
 
@@ -154,12 +168,12 @@ CLI startup; the rest are single end-to-end runs:
 ## Settings
 
 Change them under Settings → Plugins → Next Prompt, or with
-`bb plugin config next-prompt set <key> <value>`. The model is set with the
+`bb plugin config next-prompt-fork set <key> <value>`. The model is set with the
 picker above it, not here.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | Suggest automatically after each turn. `bb next-prompt suggest` works either way. |
+| `enabled` | `true` | Suggest automatically after each turn. `bb next-prompt-fork suggest` works either way. |
 | `source` | `session-fork` | `session-fork`: fork the thread's Claude Code or Codex session (see [Session fork](#session-fork)), else read the transcript. `transcript`: always read the transcript. |
 | `display` | `ghost` | `cards`: numbered cards above the composer. `ghost`: the best suggestion as grey text inside the empty composer, dismissed with Esc. `both`: cards and grey text. Applies at once. |
 | `cardClick` | `insert` | `insert` puts a clicked card's text in the draft. `send` sends it at once. |
@@ -175,17 +189,17 @@ picker above it, not here.
 ## CLI
 
 ```sh
-bb next-prompt show [thread-id] [--json]      # current suggestions, one per line
-bb next-prompt suggest [thread-id] [--json]   # generate now for an idle thread
-bb next-prompt context [thread-id]            # the transcript a request would send
-bb next-prompt source [thread-id] [--json]    # fork or transcript for this thread, and why
-bb next-prompt status [--json]                # model route and the last outcomes
-bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]
+bb next-prompt-fork show [thread-id] [--json]      # current suggestions, one per line
+bb next-prompt-fork suggest [thread-id] [--json]   # generate now for an idle thread
+bb next-prompt-fork context [thread-id]            # the transcript a request would send
+bb next-prompt-fork source [thread-id] [--json]    # fork or transcript for this thread, and why
+bb next-prompt-fork status [--json]                # model route and the last outcomes
+bb next-prompt-fork model [<provider>/<model>[@<reasoning>] | reset]
 ```
 
 `model` with no argument prints the route, such as
 `claude-code/claude-sonnet-5-5 @ low via claude -p (default)`. Set one with,
-for example, `bb next-prompt model codex/gpt-6-luna@low`; the reasoning level
+for example, `bb next-prompt-fork model codex/gpt-6-luna@low`; the reasoning level
 defaults to `low`. `reset` returns to the default.
 
 Inside a bb thread the thread id defaults to the current thread. With `--json`,
@@ -237,7 +251,7 @@ bb plugin build
 bb plugin install .
 ```
 
-After editing the source, run `bb plugin build && bb plugin reload next-prompt`.
+After editing the source, run `bb plugin build && bb plugin reload next-prompt-fork`.
 
 ## Develop
 

@@ -2,9 +2,11 @@
 // session, when the CLI that owns it can resume it on this machine, or the
 // transcript bb stores, which every provider has.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { readdir, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 export const FORK_PROVIDERS = ["claude-code", "codex"] as const;
 export type ForkProvider = (typeof FORK_PROVIDERS)[number];
@@ -14,8 +16,21 @@ export type SessionRef = { provider: ForkProvider; sessionId: string; cwd: strin
 export type Source = { kind: "fork"; ref: SessionRef } | { kind: "transcript"; reason: string };
 
 type Sdk = Pick<BbPluginApi["sdk"], "threads" | "environments" | "system">;
+/**
+ * A Codex file also names the session's `model_provider`, or null when it
+ * records none, and the Codex config line that moves the OpenAI endpoint, or
+ * null when no config does.
+ */
+export type SessionFile = { path: string; modelProvider?: string | null; endpointOverride?: string | null };
 /** The session's file on this machine, or undefined when there is none. */
-export type LocateSession = (ref: SessionRef) => Promise<string | undefined>;
+export type LocateSession = (ref: SessionRef) => Promise<SessionFile | undefined>;
+
+/**
+ * The provider a Codex fork reaches. The fork runs with --ignore-user-config,
+ * which drops a custom provider's base_url and env_key, so on any other
+ * provider it would send the session to OpenAI with OpenAI's credentials.
+ */
+const CODEX_FORK_PROVIDER = "openai";
 
 const transcript = (reason: string): Source => ({ kind: "transcript", reason });
 
@@ -42,7 +57,18 @@ export async function resolveSource(
 	if (!environment.path) return transcript("environment has no working directory");
 	const model = turn?.type === "client/turn/requested" ? turn.data.execution?.model ?? null : null;
 	const ref: SessionRef = { provider, sessionId, cwd: environment.path, model };
-	if (!(await locate(ref))) return transcript(`no ${provider} session file for ${sessionId} on this machine`);
+	const file = await locate(ref);
+	if (!file) return transcript(`no ${provider} session file for ${sessionId} on this machine`);
+	if (provider === "codex" && file.modelProvider !== CODEX_FORK_PROVIDER) {
+		return transcript(
+			file.modelProvider
+				? `codex session runs on model provider ${file.modelProvider}; a fork reaches only ${CODEX_FORK_PROVIDER}`
+				: "codex session file names no model provider",
+		);
+	}
+	if (provider === "codex" && file.endpointOverride) {
+		return transcript(`codex config moves the ${CODEX_FORK_PROVIDER} endpoint (${file.endpointOverride}); a fork ignores it and would reach OpenAI`);
+	}
 	return { kind: "fork", ref };
 }
 
@@ -71,13 +97,78 @@ export function codexSessionDir(ref: SessionRef, env: NodeJS.ProcessEnv = proces
 	return join(codexHome, "sessions", String(created.getFullYear()), pad(created.getMonth() + 1), pad(created.getDate()));
 }
 
-export async function locateSession(ref: SessionRef): Promise<string | undefined> {
+/** `model_provider` from a rollout's first line, its session_meta record. */
+export async function codexModelProvider(path: string): Promise<string | null> {
+	const input = createReadStream(path, "utf8");
+	const lines = createInterface({ input, crlfDelay: Infinity });
+	try {
+		for await (const line of lines) {
+			const record = JSON.parse(line) as { type?: unknown; payload?: { model_provider?: unknown } };
+			const value = record.type === "session_meta" ? record.payload?.model_provider : undefined;
+			return typeof value === "string" && value ? value : null;
+		}
+		return null;
+	} catch {
+		return null;
+	} finally {
+		lines.close();
+		input.destroy();
+	}
+}
+
+// Keys that send the built-in openai provider somewhere other than OpenAI.
+// Codex records model_provider = "openai" for such a session, and a fork,
+// which runs with --ignore-user-config, would drop them.
+const ENDPOINT_OVERRIDES = [
+	/^\s*(?:[\w"'-]+\s*\.\s*)*["']?(?:openai_base_url|chatgpt_base_url)["']?\s*=/,
+	/^\s*\[\s*model_providers\s*\.\s*["']?openai["']?\s*[\].]/,
+	/^\s*model_providers\s*\.\s*["']?openai["']?\s*\./,
+	/^\s*model_providers\s*=\s*\{.*\bopenai\s*=/,
+];
+
+/** TOML \\uXXXX and \\UXXXXXXXX escapes decoded, so a quoted key cannot hide from the patterns. */
+const unescapeToml = (line: string) =>
+	line.replace(/\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})/g, (escape, short?: string, long?: string) => {
+		const code = Number.parseInt(short ?? long ?? "", 16);
+		return code <= 0x10ffff ? String.fromCodePoint(code) : escape;
+	});
+
+/** The Codex config files that apply in a directory: the user's, then each project's from cwd up. */
+export function codexConfigPaths(cwd: string, env: NodeJS.ProcessEnv = process.env): string[] {
+	const paths = [join(env.CODEX_HOME || join(homedir(), ".codex"), "config.toml")];
+	for (let dir = cwd; ; dir = dirname(dir)) {
+		paths.push(join(dir, ".codex", "config.toml"));
+		if (dirname(dir) === dir) break;
+	}
+	return [...new Set(paths)];
+}
+
+/** `<file>: <line>` for the first config line that moves the OpenAI endpoint, or null. */
+export async function codexEndpointOverride(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+	for (const path of codexConfigPaths(cwd, env)) {
+		// A config that exists but cannot be read might move the endpoint.
+		const text = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) =>
+			error.code === "ENOENT" || error.code === "ENOTDIR" ? "" : null,
+		);
+		if (text === null) return `${path}: unreadable`;
+		const line = text
+			.split(/\r?\n/)
+			.map(unescapeToml)
+			.find((candidate) => ENDPOINT_OVERRIDES.some((pattern) => pattern.test(candidate)));
+		if (line) return `${path}: ${line.trim().split(/\s*=/)[0]}`;
+	}
+	return null;
+}
+
+export async function locateSession(ref: SessionRef): Promise<SessionFile | undefined> {
 	if (ref.provider === "claude-code") {
 		const path = claudeSessionPath(ref);
-		return (await isFile(path)) ? path : undefined;
+		return (await isFile(path)) ? { path } : undefined;
 	}
 	const dir = codexSessionDir(ref);
 	if (!dir) return undefined;
 	const name = (await readdir(dir).catch(() => [])).find((file) => file.startsWith("rollout-") && file.endsWith(`-${ref.sessionId}.jsonl`));
-	return name ? join(dir, name) : undefined;
+	if (!name) return undefined;
+	const path = join(dir, name);
+	return { path, modelProvider: await codexModelProvider(path), endpointOverride: await codexEndpointOverride(ref.cwd) };
 }
