@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { createFakePluginHost, makeThreadResponse, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
@@ -198,6 +201,34 @@ test("a worker thread is told to answer with the JSON the library reads", async 
 	assert.match(prompt, /Reply with the JSON only/);
 	assert.doesNotMatch(prompt, /suggestion only/);
 	assert.deepEqual(await suggestionTexts(current), ["run the tests", "no, leave it"]);
+});
+
+test("a worker's answer is shown without waiting for its archive", async () => {
+	const current = createFakePluginHost({
+		pluginId: "next-prompt",
+		settings: { timeoutSeconds: 5 },
+		sdk: {
+			threads: {
+				timeline: async () => ({ rows, timelinePage: { hasOlderRows: false, olderCursor: null } }),
+				count: async () => ({ total: 0 }),
+				get: async () => makeThreadResponse({ id: T, status: "idle" }),
+				spawn: async () => makeThreadResponse({ id: "thr_worker", status: "idle" }),
+				wait: async () => makeThreadResponse({ id: "thr_worker", status: "idle" }),
+				output: async () => ({ output: '{"suggestions": ["run the tests"]}' }),
+				archive: () => new Promise(() => {}),
+				stop: async () => makeThreadResponse({ id: "thr_worker", status: "idle" }),
+			},
+			system: {
+				executionOptions: async () => ({ providers: [{ id: "pi", capabilities: { permissionModes: ["accept-edits"] } }] }),
+			},
+		},
+	} as Parameters<typeof createFakePluginHost>[0]);
+	await plugin(current.bb);
+	await current.harness.callRpc("model_set", { providerId: "pi", model: "any", reasoningLevel: "low" });
+	const started = performance.now();
+	const result = JSON.parse((await current.harness.runCli(["suggest", T, "--json"])).stdout) as { reason: string };
+	assert.equal(result.reason, "shown");
+	assert.ok(performance.now() - started < 1_000);
 });
 
 test("a saved display of banner falls back to the ghost default", async () => {
@@ -409,4 +440,216 @@ test("suggest regenerates even when the conversation is unchanged", async () => 
 	const result = await current.harness.runCli(["suggest", T]);
 	assert.equal(result.stdout, "run the tests");
 	assert.equal(requests, 2);
+});
+
+test("a request that waited for a slot is stored under the model that answered", async () => {
+	const held: Array<() => void> = [];
+	const models: string[] = [];
+	globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+		const { model } = JSON.parse(String(init?.body)) as { model: string };
+		models.push(model);
+		if (models.length <= 2) await new Promise<void>((resolve) => held.push(resolve));
+		return new Response(JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ suggestions: [`ask ${model}`] }) }] }));
+	}) as typeof fetch;
+	const current = createFakePluginHost({
+		pluginId: "next-prompt",
+		settings: { apiFormat: "anthropic", apiModel: "test-model" },
+		sdk: {
+			threads: {
+				timeline: async ({ threadId }) => ({
+					rows: conversation("Fixed it. Should I run the tests?").map((row) => ({ ...row, threadId })),
+					timelinePage: { hasOlderRows: false, olderCursor: null },
+				}),
+				count: async () => ({ total: 0 }),
+				get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle" }),
+			},
+		},
+	});
+	await plugin(current.bb);
+	const waiting = async () => (JSON.parse((await current.harness.runCli(["status", "--json"])).stdout) as { waiting: number }).waiting;
+	const until = async (condition: () => boolean | Promise<boolean>) => {
+		for (let attempt = 0; attempt < 200 && !(await condition()); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+	};
+	const busy = [current.harness.runCli(["suggest", "thr_a"]), current.harness.runCli(["suggest", "thr_b"])];
+	await until(() => held.length === 2);
+	assert.equal(held.length, 2, "two requests hold both slots");
+	const queued = current.harness.runCli(["suggest", T]);
+	await until(async () => (await waiting()) === 1);
+	assert.equal(await waiting(), 1, "the third request waits for a slot");
+	await current.harness.setSettings({ apiFormat: "anthropic", apiModel: "model-b" });
+	for (const release of held) release();
+	await Promise.all([...busy, queued]);
+	assert.equal(models.at(-1), "model-b");
+
+	await current.harness.setSettings({ apiFormat: "anthropic", apiModel: "test-model" });
+	await idle(current);
+	assert.equal(models.at(-1), "test-model", "model-b's answer is not reused for test-model");
+	assert.equal(await shown(current), "ask test-model");
+});
+
+const until = async (condition: () => boolean | Promise<boolean>) => {
+	for (let attempt = 0; attempt < 200 && !(await condition()); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+};
+const waitingFor = async (current: FakePluginHost) =>
+	(JSON.parse((await current.harness.runCli(["status", "--json"])).stdout) as { waiting: number }).waiting;
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Rows that name their thread, so a worker prompt says which thread it serves. */
+const rowsOf = (threadId: string) =>
+	conversation(`Fixed ${threadId}. Should I run the tests?`).map((row) => ({ ...row, threadId }));
+const page = (threadId: string) => ({ rows: rowsOf(threadId), timelinePage: { hasOlderRows: false, olderCursor: null } });
+const workerOptions = async () => ({ providers: [{ id: "pi", capabilities: { permissionModes: ["accept-edits"] } }] });
+
+test("a cancelled worker has exited before the next request takes its slot", async () => {
+	const log: string[] = [];
+	const exited = new Set<string>();
+	const onExit = new Map<string, () => void>();
+	const current = createFakePluginHost({
+		pluginId: "next-prompt",
+		sdk: {
+			threads: {
+				timeline: async ({ threadId }) => page(threadId),
+				count: async () => ({ total: 0 }),
+				get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle", providerId: "pi" }),
+				spawn: async (args) => {
+					const id = `w_${/Fixed (thr_\w+)/.exec(String(args?.prompt))?.[1]}`;
+					log.push(`spawn ${id}`);
+					return makeThreadResponse({ id, status: "idle" });
+				},
+				// A worker leaves "stopping" a little after stop returns.
+				wait: ({ threadId, signal }) =>
+					threadId === `w_${T}` || exited.has(threadId)
+						? Promise.resolve(makeThreadResponse({ id: threadId, status: "idle" }))
+						: new Promise((resolve, reject) => {
+								onExit.set(threadId, () => resolve(makeThreadResponse({ id: threadId, status: "idle" })));
+								signal?.addEventListener("abort", () => reject(signal.reason));
+							}),
+				output: async () => ({ output: '{"suggestions": ["run the tests"]}' }),
+				archive: async ({ threadId }) => {
+					await pause(20);
+					log.push(`archive ${threadId}`);
+					return makeThreadResponse({ id: threadId, status: "idle" });
+				},
+				stop: async ({ threadId }) => {
+					log.push(`stop ${threadId}`);
+					setTimeout(() => {
+						log.push(`exit ${threadId}`);
+						exited.add(threadId);
+						onExit.get(threadId)?.();
+					}, 50);
+					return { ok: true };
+				},
+			},
+			system: { executionOptions: workerOptions },
+		},
+	} as Parameters<typeof createFakePluginHost>[0]);
+	await plugin(current.bb);
+	await current.harness.callRpc("model_set", { providerId: "pi", model: "any", reasoningLevel: "low" });
+	const busy = [current.harness.runCli(["suggest", "thr_a"]), current.harness.runCli(["suggest", "thr_b"])];
+	await until(() => log.length === 2);
+	const queued = current.harness.runCli(["suggest", T]);
+	await until(async () => (await waitingFor(current)) === 1);
+	assert.equal(await waitingFor(current), 1, "the third request waits for a slot");
+	await current.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: "thr_a", status: "active" }) });
+	await until(() => log.includes(`spawn w_${T}`));
+	assert.ok(log.indexOf("exit w_thr_a") !== -1, "the cancelled worker exited");
+	assert.ok(log.indexOf("exit w_thr_a") < log.indexOf(`spawn w_${T}`), log.join(", "));
+	await current.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: "thr_b", status: "active" }) });
+	await Promise.all([...busy, queued]);
+});
+
+test("a slow source lookup holds no request slot", async () => {
+	let releaseLookups!: () => void;
+	const lookups = new Promise<void>((resolve) => {
+		releaseLookups = resolve;
+	});
+	const current = createFakePluginHost({
+		pluginId: "next-prompt",
+		sdk: {
+			threads: {
+				timeline: async ({ threadId }) => page(threadId),
+				count: async () => ({ total: 0 }),
+				get: async ({ threadId }) =>
+					makeThreadResponse({ id: threadId, status: "idle", providerId: threadId === T ? "pi" : "claude-code" }),
+				events: {
+					list: async () => {
+						await lookups;
+						return [];
+					},
+				},
+				spawn: async () => makeThreadResponse({ id: "w", status: "idle" }),
+				wait: async () => makeThreadResponse({ id: "w", status: "idle" }),
+				output: async () => ({ output: '{"suggestions": ["run the tests"]}' }),
+				archive: async () => makeThreadResponse({ id: "w", status: "idle" }),
+				stop: async () => makeThreadResponse({ id: "w", status: "idle" }),
+			},
+			system: { executionOptions: workerOptions },
+		},
+	} as Parameters<typeof createFakePluginHost>[0]);
+	await plugin(current.bb);
+	await current.harness.callRpc("model_set", { providerId: "pi", model: "any", reasoningLevel: "low" });
+	const looking = [current.harness.runCli(["suggest", "thr_a"]), current.harness.runCli(["suggest", "thr_b"])];
+	await pause(20);
+	const result = await Promise.race([current.harness.runCli(["suggest", T]), pause(1_000).then(() => ({ stdout: "still waiting" }))]);
+	assert.equal(result.stdout, "run the tests");
+	releaseLookups();
+	await Promise.all(looking);
+});
+
+test("routing settings changed during the source lookup decide the route", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "next-prompt-route-"));
+	const previous = process.env.CLAUDE_CONFIG_DIR;
+	try {
+		const work = join(dir, "work");
+		await mkdir(join(dir, "projects", work.replace(/[^a-zA-Z0-9]/g, "-")), { recursive: true });
+		await mkdir(work);
+		await writeFile(join(dir, "projects", work.replace(/[^a-zA-Z0-9]/g, "-"), "sess-1.jsonl"), "{}\n");
+		const claude = join(dir, "claude");
+		await writeFile(claude, `#!/bin/sh\ncat >/dev/null\necho '{"result": "{\\"suggestions\\": [\\"from the fork\\"]}"}'\n`);
+		await chmod(claude, 0o755);
+		process.env.CLAUDE_CONFIG_DIR = dir;
+		let releaseLookup!: () => void;
+		const lookup = new Promise<void>((resolve) => {
+			releaseLookup = resolve;
+		});
+		let looking = false;
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ content: [{ type: "text", text: '{"suggestions": ["from the API"]}' }] }))) as typeof fetch;
+		const current = createFakePluginHost({
+			pluginId: "next-prompt",
+			settings: { claudePath: claude, apiModel: "test-model" },
+			sdk: {
+				threads: {
+					timeline: async ({ threadId }) => page(threadId),
+					count: async () => ({ total: 0 }),
+					get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle", providerId: "claude-code", environmentId: "env_1" }),
+					events: {
+						list: async (args) => {
+							const base = { id: "evt_1", seq: 9, threadId: T, scope: { kind: "thread" }, createdAt: 0 };
+							return args?.types?.[0] === "thread/identity"
+								? [{ ...base, type: "thread/identity", data: { providerThreadId: "sess-1" } }]
+								: [];
+						},
+					},
+				},
+				environments: {
+					get: async () => {
+						looking = true;
+						await lookup;
+						return { hostId: "host_here", path: work };
+					},
+				},
+				system: { config: async () => ({ primaryHostId: "host_here" }) },
+			},
+		} as Parameters<typeof createFakePluginHost>[0]);
+		await plugin(current.bb);
+		const asked = current.harness.runCli(["suggest", T]);
+		await until(() => looking);
+		await current.harness.setSettings({ claudePath: claude, apiFormat: "anthropic", apiModel: "test-model" });
+		releaseLookup();
+		assert.equal((await asked).stdout, "from the API");
+	} finally {
+		if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+		else process.env.CLAUDE_CONFIG_DIR = previous;
+		await rm(dir, { recursive: true, force: true });
+	}
 });
